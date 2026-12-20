@@ -3,10 +3,14 @@ import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { pool } from "../db.js";
-import jwt from "jsonwebtoken";
-import { JWT_SECRET } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
-import { loginLimiter, registerLimiter } from "../middleware/rateLimit.js";
+import { loginLimiter, refreshLimiter, registerLimiter } from "../middleware/rateLimit.js";
+import {
+  clearSessionCookies,
+  revokeAllSessions,
+  sha256,
+  startSession,
+} from "../utils/session.js";
 
 export const authRouter = Router();
 
@@ -133,12 +137,6 @@ authRouter.post("/confirm", async (req, res) => {
 
 
 
-const COOKIE_OPTIONS = {
-  httpOnly: true, // JavaScript cannot read this cookie
-  secure: process.env.NODE_ENV === "production", // https only in production
-  sameSite: "lax" as const,
-};
-
 // Used so the response time is the same when the email does not exist
 const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 12);
 
@@ -186,16 +184,8 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
       return;
     }
 
-    // The pass (JWT): holds the user id and role, valid for 7 days
-    const token = jwt.sign({ role: user.role }, JWT_SECRET, {
-      subject: String(user.id),
-      expiresIn: "7d",
-    });
-
-    res.cookie("token", token, {
-      ...COOKIE_OPTIONS,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    // Give the short pass (JWT) and the long refresh pass
+    await startSession(res, user.id, user.role);
 
     res.status(200).json({
       user: { id: user.id, name: user.name, email: user.email, role: user.role },
@@ -206,9 +196,89 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
   }
 });
 
-authRouter.post("/logout", (_req, res) => {
-  res.clearCookie("token", COOKIE_OPTIONS);
+authRouter.post("/logout", async (req, res) => {
+  // Cancel the refresh pass in the database, not only in the browser
+  const token = req.cookies?.refresh_token;
+  if (typeof token === "string") {
+    try {
+      await pool.query(
+        "UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1 AND revoked_at IS NULL",
+        [sha256(token)],
+      );
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  clearSessionCookies(res);
   res.status(200).json({ message: "Logged out" });
+});
+
+// Get a new short pass using the refresh pass
+authRouter.post("/refresh", refreshLimiter, async (req, res) => {
+  const token = req.cookies?.refresh_token;
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
+    clearSessionCookies(res);
+    res.status(401).json({ message: "Please log in" });
+    return;
+  }
+
+  try {
+    const found = await pool.query(
+      `SELECT id, user_id, revoked_at, expires_at > NOW() AS valid
+       FROM refresh_tokens WHERE token_hash = $1`,
+      [sha256(token)],
+    );
+    const row = found.rows[0];
+
+    if (!row) {
+      clearSessionCookies(res);
+      res.status(401).json({ message: "Please log in" });
+      return;
+    }
+
+    // An old pass is used again: it may be stolen. Cancel all passes of this user.
+    if (row.revoked_at) {
+      await revokeAllSessions(row.user_id);
+      clearSessionCookies(res);
+      res.status(401).json({ message: "Please log in again" });
+      return;
+    }
+
+    if (!row.valid) {
+      clearSessionCookies(res);
+      res.status(401).json({ message: "Session expired" });
+      return;
+    }
+
+    // Cancel the old pass. It works only once.
+    const revoked = await pool.query(
+      "UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL RETURNING id",
+      [row.id],
+    );
+    if (revoked.rowCount === 0) {
+      clearSessionCookies(res);
+      res.status(401).json({ message: "Please log in" });
+      return;
+    }
+
+    const result = await pool.query(
+      "SELECT id, role, is_blocked, is_confirmed FROM users WHERE id = $1",
+      [row.user_id],
+    );
+    const user = result.rows[0];
+    if (!user || user.is_blocked || !user.is_confirmed) {
+      await revokeAllSessions(row.user_id);
+      clearSessionCookies(res);
+      res.status(401).json({ message: "Please log in" });
+      return;
+    }
+
+    await startSession(res, user.id, user.role);
+    res.status(200).json({ message: "Session renewed" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong" });
+  }
 });
 
 // Who am I? Works only when logged in

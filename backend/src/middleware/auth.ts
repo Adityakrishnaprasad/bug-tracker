@@ -11,7 +11,7 @@ export async function requireAuth(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
-  const token = req.cookies?.token;
+  const token = req.cookies?.access_token;
   if (!token) {
     res.status(401).json({ message: "Please log in" });
     return;

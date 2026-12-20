@@ -29,3 +29,12 @@ export const apiLimiter = rateLimit({
   legacyHeaders: false,
   message,
 });
+
+// Refresh: 60 per 15 minutes per IP
+export const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message,
+});
